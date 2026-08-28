@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: toy-spring
+  namespace: toy-platform
+spec:
+  selector:
+    app: toy-spring
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

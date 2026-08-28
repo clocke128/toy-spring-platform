@@ -1,0 +1,206 @@
+---
+- name: Build and deploy the toy Spring platform
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    cluster_name: toy-platform
+    app_namespace: toy-platform
+    image_name: localhost/toy-spring-platform:dev
+    image_archive: /tmp/toy-spring-platform.tar
+
+  tasks:
+    - name: Find the available container engine
+      ansible.builtin.shell: |
+        command -v podman || command -v docker
+      args:
+        executable: /bin/bash
+      register: container_engine
+      changed_when: false
+
+    - name: Select the kind provider
+      ansible.builtin.set_fact:
+        kind_provider: >-
+          {{ 'podman' if container_engine.stdout | basename == 'podman'
+             else 'docker' }}
+
+    - name: Inspect existing kind clusters
+      ansible.builtin.command:
+        argv:
+          - kind
+          - get
+          - clusters
+      environment:
+        KIND_EXPERIMENTAL_PROVIDER: "{{ kind_provider }}"
+      register: kind_clusters
+      changed_when: false
+
+    - name: Create the kind cluster
+      ansible.builtin.command:
+        argv:
+          - kind
+          - create
+          - cluster
+          - --name
+          - "{{ cluster_name }}"
+      environment:
+        KIND_EXPERIMENTAL_PROVIDER: "{{ kind_provider }}"
+      when: cluster_name not in kind_clusters.stdout_lines
+
+    - name: Build the Spring Boot container
+      ansible.builtin.command:
+        argv:
+          - "{{ container_engine.stdout }}"
+          - build
+          - --tag
+          - "{{ image_name }}"
+          - --file
+          - Containerfile
+          - .
+      args:
+        chdir: "{{ playbook_dir }}"
+      changed_when: true
+
+    - name: Remove an earlier Podman image archive
+      ansible.builtin.file:
+        path: "{{ image_archive }}"
+        state: absent
+      when: kind_provider == 'podman'
+
+    - name: Export the image for Podman-based kind
+      ansible.builtin.command:
+        argv:
+          - "{{ container_engine.stdout }}"
+          - save
+          - --output
+          - "{{ image_archive }}"
+          - "{{ image_name }}"
+      when: kind_provider == 'podman'
+      changed_when: true
+
+    - name: Load the image archive into Podman-based kind
+      ansible.builtin.command:
+        argv:
+          - kind
+          - load
+          - image-archive
+          - "{{ image_archive }}"
+          - --name
+          - "{{ cluster_name }}"
+      environment:
+        KIND_EXPERIMENTAL_PROVIDER: podman
+      when: kind_provider == 'podman'
+      changed_when: true
+
+    - name: Load the image into Docker-based kind
+      ansible.builtin.command:
+        argv:
+          - kind
+          - load
+          - docker-image
+          - "{{ image_name }}"
+          - --name
+          - "{{ cluster_name }}"
+      environment:
+        KIND_EXPERIMENTAL_PROVIDER: docker
+      when: kind_provider == 'docker'
+      changed_when: true
+
+    - name: Apply the Kubernetes objects
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - apply
+          - --filename
+          - k8s
+      args:
+        chdir: "{{ playbook_dir }}"
+      register: kubectl_apply
+      changed_when: >-
+        'created' in kubectl_apply.stdout or
+        'configured' in kubectl_apply.stdout
+
+    - name: Wait for the application rollout
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - rollout
+          - status
+          - deployment/toy-spring
+          - --namespace
+          - "{{ app_namespace }}"
+          - --timeout
+          - 180s
+      changed_when: false
+
+    - name: Remove an earlier smoke-test pod
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - delete
+          - pod
+          - smoke-test
+          - --namespace
+          - "{{ app_namespace }}"
+          - --ignore-not-found=true
+      changed_when: false
+
+    - name: Launch the smoke-test pod
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - run
+          - smoke-test
+          - --namespace
+          - "{{ app_namespace }}"
+          - --image=docker.io/library/busybox:1.36
+          - --restart=Never
+          - --command
+          - --
+          - /bin/sh
+          - -c
+          - wget -qO- http://toy-spring/hello
+      register: smoke_test_launch
+      changed_when: "'created' in smoke_test_launch.stdout"
+
+    - name: Wait for the smoke test to succeed
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - wait
+          - pod/smoke-test
+          - --namespace
+          - "{{ app_namespace }}"
+          - "--for=jsonpath={.status.phase}=Succeeded"
+          - --timeout=60s
+      changed_when: false
+
+    - name: Read the application response
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - logs
+          - smoke-test
+          - --namespace
+          - "{{ app_namespace }}"
+      register: smoke_test
+      changed_when: false
+
+    - name: Require a successful application response
+      ansible.builtin.assert:
+        that:
+          - "'Hello from Spring Boot on Kubernetes' in smoke_test.stdout"
+        success_msg: "Spring Boot application is healthy inside Kubernetes."
+        fail_msg: "The smoke-test pod did not receive the expected response."
+
+    - name: Remove the successful smoke-test pod
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - delete
+          - pod
+          - smoke-test
+          - --namespace
+          - "{{ app_namespace }}"
+      changed_when: true
